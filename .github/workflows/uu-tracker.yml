@@ -4,10 +4,9 @@ on:
   # 每 6 小时检测一次（UTC）
   schedule:
     - cron: "0 */6 * * *"
-  # 支持手动触发
   workflow_dispatch:
 
-# 同一时间只跑一轮，避免重复上传
+# 同一时间只跑一轮，避免并发重复上传
 concurrency:
   group: uu-remote-tracker
   cancel-in-progress: false
@@ -15,9 +14,14 @@ concurrency:
 permissions:
   contents: write
 
+env:
+  REPO: ${{ github.repository }}
+  # 收录平台清单，用于生成 Release 说明里的状态表
+  PLATFORMS: "windows android mac"
+
 jobs:
   track:
-    name: 跟踪 ${{ matrix.platform }}
+    name: 收录 ${{ matrix.platform }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -36,6 +40,8 @@ jobs:
     steps:
       - name: 查询当前线上版本
         id: query
+        env:
+          RID: ${{ matrix.release_id }}
         run: |
           set -euo pipefail
 
@@ -53,38 +59,23 @@ jobs:
             exit 0
           fi
 
-          released_iso=$(date -u -d "@$ts" '+%Y-%m-%d %H:%M:%S UTC' 2>/dev/null || echo "$ts")
-          tag="${{ matrix.platform }}-v$ver"
-
           echo "found=true" >> "$GITHUB_OUTPUT"
           echo "version=$ver" >> "$GITHUB_OUTPUT"
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "released=$released_iso" >> "$GITHUB_OUTPUT"
-
-          # 已存在同 tag 的 release 就跳过
-          if gh release view "$tag" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-            echo "::notice::$tag 已存在，跳过"
-          else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::发现新版本 $ver，准备发布"
-          fi
-        env:
-          RID: ${{ matrix.release_id }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          echo "tag=uuyc_${ver}" >> "$GITHUB_OUTPUT"
+          echo "released=$(date -u -d "@$ts" '+%Y-%m-%d %H:%M UTC' 2>/dev/null || echo "$ts")" >> "$GITHUB_OUTPUT"
 
       - name: 下载安装包
         id: fetch
-        if: steps.query.outputs.found == 'true' && steps.query.outputs.exists == 'false'
+        if: steps.query.outputs.found == 'true'
         env:
           RID: ${{ matrix.release_id }}
           VER: ${{ steps.query.outputs.version }}
+          EXT: ${{ matrix.ext }}
+          PLATFORM: ${{ matrix.platform }}
         run: |
           set -euo pipefail
 
           entry="https://api.nrd.nie.163.com/api/v1/release/dl/${RID}?channel=gwqd"
-
-          # 取 302 的 Location（真实 CDN 地址）
           location=$(curl -fsS --retry 3 --max-time 30 -o /dev/null -D - "$entry" \
             | tr -d '\r' \
             | awk 'tolower($1) == "location:" { sub(/^[Ll]ocation:[[:space:]]*/, ""); print; exit }')
@@ -93,44 +84,77 @@ jobs:
             echo "::error::下载入口未返回重定向地址"
             exit 1
           fi
-          echo "CDN: $location"
 
-          asset="uu-remote-${VER}-${{ matrix.platform }}.${{ matrix.ext }}"
-          echo "asset=$asset" >> "$GITHUB_OUTPUT"
-
+          asset="uuyc_${VER}_${PLATFORM}.${EXT}"
           curl -fL --retry 3 --retry-delay 5 --max-time 1800 -o "$asset" "$location"
-          size=$(du -h "$asset" | cut -f1)
-          echo "大小: $size"
-          echo "size=$size" >> "$GITHUB_OUTPUT"
 
-      - name: 创建 Release
-        if: steps.query.outputs.found == 'true' && steps.query.outputs.exists == 'false'
+          echo "asset=$asset" >> "$GITHUB_OUTPUT"
+          echo "size=$(stat -c%s "$asset")" >> "$GITHUB_OUTPUT"
+          echo "::notice::已下载 $asset ($(awk -v s="$(stat -c%s "$asset")" 'BEGIN{printf "%.2f MB", s/1048576}'))"
+
+      - name: 收录到同一版本 Release
+        if: steps.query.outputs.found == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.query.outputs.tag }}
           VER: ${{ steps.query.outputs.version }}
-          RELEASED: ${{ steps.query.outputs.released }}
           ASSET: ${{ steps.fetch.outputs.asset }}
-          SIZE: ${{ steps.fetch.outputs.size }}
-          PLATFORM: ${{ matrix.platform }}
+          LOCAL_SIZE: ${{ steps.fetch.outputs.size }}
         run: |
           set -euo pipefail
 
-          title="uu 远程 ${PLATFORM} v${VER}"
+          # ── 1. 确保 Release 存在（并发创建的冲突可容忍） ──
+          if ! gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            echo "Release 不存在，创建 $TAG"
+            gh release create "$TAG" \
+              --repo "$REPO" \
+              --target main \
+              --title "$TAG" \
+              --notes "收录中…" 2>&1 || true
 
-          notes=$(cat <<EOF
-          **平台**：${PLATFORM}
-          **版本**：v${VER}
-          **发布时间**：${RELEASED}
-          **安装包**：${ASSET}（${SIZE}）
+            for i in $(seq 1 10); do
+              gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1 && break
+              sleep 2
+            done
+          fi
 
-          > 版本信息来自官方分发接口 \`dl-infos?channel=gwqd\`，安装包由官方 CDN 直链下载，未做任何改动。
-          EOF
-          )
+          # ── 2. 上传资产：同大小跳过，不同则覆盖 ──
+          assets=$(gh release view "$TAG" --repo "$REPO" --json assets)
+          remote_size=$(printf '%s' "$assets" \
+            | jq -r --arg n "$ASSET" '.assets[] | select(.name == $n) | .size' | head -1)
 
-          gh release create "$TAG" "$ASSET" \
-            --repo "${{ github.repository }}" \
-            --title "$title" \
-            --notes "$notes"
+          if [ -n "$remote_size" ] && [ "$remote_size" = "$LOCAL_SIZE" ]; then
+            echo "::notice::$ASSET 已存在且大小一致，跳过上传"
+          else
+            gh release upload "$TAG" "$ASSET" --repo "$REPO" --clobber
+            echo "::notice::已上传 $ASSET"
+            assets=$(gh release view "$TAG" --repo "$REPO" --json assets)
+          fi
 
-          echo "::notice::已发布 $TAG"
+          # ── 3. 重写说明：标注三端收录状态 ──
+          notes="**版本**：${VER}"
+          notes="${notes}"$'\n\n'
+          notes="${notes}| 平台 | 状态 | 文件 | 大小 |"
+          notes="${notes}"$'\n'
+          notes="${notes}| --- | --- | --- | --- |"
+
+          for p in $PLATFORMS; do
+            hit=$(printf '%s' "$assets" \
+              | jq -r --arg p "$p" '.assets[] | select(.name | contains($p)) | "\(.name)\t\(.size)"' \
+              | head -1)
+            if [ -z "$hit" ]; then
+              notes="${notes}"$'\n'"| ${p} | ⏳ 待发布 | — | — |"
+            else
+              n=${hit%%$'\t'*}
+              s=${hit##*$'\t'}
+              mb=$(awk -v s="$s" 'BEGIN{printf "%.2f", s/1048576}')
+              notes="${notes}"$'\n'"| ${p} | ✅ | ${n} | ${mb} MB |"
+            fi
+          done
+
+          notes="${notes}"$'\n\n'
+          notes="${notes}> 安装包来自官方 CDN 直链，未做改动。同一版本各平台发布不同步时，先到的先收录，后到的自动补入同一个 Release。"
+
+          printf '%s\n' "$notes" > /tmp/notes.md
+          gh release edit "$TAG" --repo "$REPO" --notes-file /tmp/notes.md
+          echo "::notice::已刷新 ${TAG} 的平台状态"
