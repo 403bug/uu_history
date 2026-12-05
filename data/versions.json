@@ -1,0 +1,50 @@
+{
+  "channel": "gwqd",
+  "source": "https://api.nrd.nie.163.com/api/v1/release/dl-infos?channel=gwqd",
+  "platforms": {
+    "android": [
+      {
+        "version": "4.50.0",
+        "released_at": 1796268655,
+        "released_at_iso": "2026-12-03T11:30:55+08:00",
+        "collected_at": "2026-12-05T18:01:34+08:00",
+        "release_id": 2,
+        "http_status": 302,
+        "kind": "binary",
+        "filename": "uuyc_4.50.0.apk",
+        "ext": "apk",
+        "size_bytes": 28691774,
+        "size_mb": 27.36
+      }
+    ],
+    "ios": [
+      {
+        "version": "4.50.0",
+        "released_at": 1796299144,
+        "released_at_iso": "2026-12-03T19:59:04+08:00",
+        "collected_at": "2026-12-05T18:01:34+08:00",
+        "release_id": 3,
+        "http_status": 302,
+        "kind": "app_store",
+        "url": "itms-apps://itunes.apple.com/app/id1642306791",
+        "store_id": "1642306791"
+      }
+    ],
+    "mac": [
+      {
+        "version": "4.50.0",
+        "released_at": 1796354106,
+        "released_at_iso": "2026-12-04T11:15:06+08:00",
+        "collected_at": "2026-12-05T18:01:35+08:00",
+        "release_id": 4,
+        "http_status": 302,
+        "kind": "binary",
+        "filename": "uuyc_4.50.0.pkg",
+        "ext": "pkg",
+        "size_bytes": 92527430,
+        "size_mb": 88.24
+      }
+    ]
+  },
+  "updated_at": "2026-12-05T18:01:55+08:00"
+}
