@@ -188,14 +188,13 @@ jobs:
           API='https://api.nrd.nie.163.com/api/v1/release/dl-infos?channel=gwqd'
           json=$(curl -fsSL --retry 3 --max-time 30 "$API")
 
-          # 本次涉及到的版本 → tag 集合（多平台可能版本不同）
-          tags=$(for id in 1 2 4; do
-            printf '%s' "$json" | jq -r --arg id "$id" \
-              '.data.release_download_info_map[$id].version_name // empty'
-          done | grep -v '^$' | sort -u | sed 's/^/uuyc_/')
+          # 遍历仓库全部版本 Release（不只当前版本）：
+          # 接口只给最新版本号，历史 Release 若只靠它会被漏刷，永远停在旧格式
+          tags=$(gh release list --repo "$REPO" --limit 200 --json tagName \
+            -q '.[].tagName' | grep '^uuyc_' || true)
 
           if [ -z "$tags" ]; then
-            echo "::warning::接口未返回任何版本号，跳过"
+            echo "::notice::仓库内暂无 uuyc_ 版本 Release，跳过"
             exit 0
           fi
           echo "待刷新: $(printf '%s' "$tags" | tr '\n' ' ')"
