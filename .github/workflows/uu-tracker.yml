@@ -69,7 +69,6 @@ jobs:
           echo "version=$ver" >> "$GITHUB_OUTPUT"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "asset=$asset" >> "$GITHUB_OUTPUT"
-          echo "released=$(date -u -d "@$ts" '+%Y-%m-%d %H:%M UTC' 2>/dev/null || echo "$ts")" >> "$GITHUB_OUTPUT"
 
           # 取 CDN 真实地址；失败时不中断，交给下面的空值判断
           entry="https://api.nrd.nie.163.com/api/v1/release/dl/${RID}?channel=gwqd"
@@ -201,17 +200,6 @@ jobs:
           fi
           echo "待刷新: $(printf '%s' "$tags" | tr '\n' ' ')"
 
-          # 平台 → id 映射，用于取各端发布时间
-          # 用 jq 的 strftime 而非 date 命令，避免 BSD/GNU date 差异
-          rel_time() {
-            local rid="$1" v
-            v=$(printf '%s' "$json" | jq -r --arg id "$rid" \
-              '.data.release_download_info_map[$id].released_at
-               | if . == null or . == "" then empty
-                 else tonumber | strftime("%Y-%m-%d %H:%M UTC") end' 2>/dev/null || true)
-            echo "${v:-—}"
-          }
-
           for tag in $tags; do
             if ! gh release view "$tag" --repo "$REPO" >/dev/null 2>&1; then
               echo "::notice::$tag 不存在，跳过"
@@ -223,31 +211,26 @@ jobs:
 
             notes="**版本**：${ver}"
             notes="${notes}"$'\n\n'
-            notes="${notes}| 平台 | 状态 | 文件 | 大小 | 发布时间 |"
+            notes="${notes}| 平台 | 状态 | 文件 | 大小 | 收录时间 |"
             notes="${notes}"$'\n'
             notes="${notes}| --- | --- | --- | --- | --- |"
 
             for p in $PLATFORMS; do
-              case "$p" in
-                windows) rid=1 ;;
-                android) rid=2 ;;
-                mac)     rid=4 ;;
-                *)       rid="" ;;
-              esac
-
-              when="—"
-              [ -n "$rid" ] && when=$(rel_time "$rid")
-
+              # 用资产上传时间而非接口时间：接口只给当前版本，对历史版本会张冠李戴
               hit=$(printf '%s' "$assets" \
-                | jq -r --arg p "$p" '.assets[] | select(.name | contains($p)) | "\(.name)\t\(.size)"' \
+                | jq -r --arg p "$p" '.assets[]
+                    | select(.name | contains($p))
+                    | "\(.name)\t\(.size)\t\(.createdAt[0:19] + "Z" | fromdateiso8601 | strftime("%Y-%m-%d %H:%M UTC"))"' \
                 | head -1)
 
               if [ -z "$hit" ]; then
-                notes="${notes}"$'\n'"| ${p} | ⏳ 待发布 | — | — | ${when} |"
+                notes="${notes}"$'\n'"| ${p} | ⏳ 待发布 | — | — | — |"
               else
                 n=${hit%%$'\t'*}
-                s=${hit##*$'\t'}
-                mb=$(awk -v s="$s" 'BEGIN{printf "%.2f", s/1048576}')
+                rest=${hit#*$'\t'}
+                sz=${rest%%$'\t'*}
+                when=${rest#*$'\t'}
+                mb=$(awk -v s="$sz" 'BEGIN{printf "%.2f", s/1048576}')
                 notes="${notes}"$'\n'"| ${p} | ✅ | ${n} | ${mb} MB | ${when} |"
               fi
             done
