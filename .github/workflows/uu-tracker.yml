@@ -38,10 +38,13 @@ jobs:
             ext: pkg
 
     steps:
-      - name: 查询当前线上版本
-        id: query
+      - name: 查询版本并比对是否需要更新
+        id: probe
         env:
           RID: ${{ matrix.release_id }}
+          PLATFORM: ${{ matrix.platform }}
+          EXT: ${{ matrix.ext }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
 
@@ -55,51 +58,75 @@ jobs:
 
           if [ -z "$ver" ]; then
             echo "::warning::id=$RID 无版本数据，跳过"
-            echo "found=false" >> "$GITHUB_OUTPUT"
+            echo "need=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          echo "found=true" >> "$GITHUB_OUTPUT"
+          tag="uuyc_${ver}"
+          asset="uuyc_${ver}_${PLATFORM}.${EXT}"
+
           echo "version=$ver" >> "$GITHUB_OUTPUT"
-          echo "tag=uuyc_${ver}" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "asset=$asset" >> "$GITHUB_OUTPUT"
           echo "released=$(date -u -d "@$ts" '+%Y-%m-%d %H:%M UTC' 2>/dev/null || echo "$ts")" >> "$GITHUB_OUTPUT"
 
-      - name: 下载安装包
-        id: fetch
-        if: steps.query.outputs.found == 'true'
-        env:
-          RID: ${{ matrix.release_id }}
-          VER: ${{ steps.query.outputs.version }}
-          EXT: ${{ matrix.ext }}
-          PLATFORM: ${{ matrix.platform }}
-        run: |
-          set -euo pipefail
-
+          # 官方 CDN 的真实地址与文件体积
           entry="https://api.nrd.nie.163.com/api/v1/release/dl/${RID}?channel=gwqd"
           location=$(curl -fsS --retry 3 --max-time 30 -o /dev/null -D - "$entry" \
             | tr -d '\r' \
             | awk 'tolower($1) == "location:" { sub(/^[Ll]ocation:[[:space:]]*/, ""); print; exit }')
 
           if [ -z "$location" ]; then
-            echo "::error::下载入口未返回重定向地址"
-            exit 1
+            echo "::warning::未取得 CDN 地址，跳过"
+            echo "need=false" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
 
-          asset="uuyc_${VER}_${PLATFORM}.${EXT}"
-          curl -fL --retry 3 --retry-delay 5 --max-time 1800 -o "$asset" "$location"
+          cdn_size=$(curl -fsS -I --max-time 30 "$location" 2>/dev/null | tr -d '\r' \
+            | awk 'tolower($1) == "content-length:" { gsub(/[^0-9]/, "", $0); print; exit }')
+          if [ -z "$cdn_size" ]; then
+            cdn_size=$(curl -fsS --max-time 30 -r 0-0 -o /dev/null -D - "$location" | tr -d '\r' \
+              | awk 'tolower($1) == "content-range:" { split($0, a, "/"); print a[2]; exit }')
+          fi
+          echo "cdn_size=$cdn_size"
 
-          echo "asset=$asset" >> "$GITHUB_OUTPUT"
-          echo "size=$(stat -c%s "$asset")" >> "$GITHUB_OUTPUT"
-          echo "::notice::已下载 $asset ($(awk -v s="$(stat -c%s "$asset")" 'BEGIN{printf "%.2f MB", s/1048576}'))"
+          # 远端已有同名资产的大小
+          assets=$(gh release view "$tag" --repo "$REPO" --json assets 2>/dev/null || echo '{"assets":[]}')
+          remote_size=$(printf '%s' "$assets" \
+            | jq -r --arg n "$asset" '.assets[] | select(.name == $n) | .size' | head -1)
+          echo "remote_size=${remote_size:-<不存在>}"
+
+          if [ -n "$remote_size" ] && [ -n "$cdn_size" ] && [ "$remote_size" = "$cdn_size" ]; then
+            echo "::notice::${asset} 已是最新（${cdn_size} 字节），无需下载"
+            echo "need=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::${asset} 需要收录（远端 ${remote_size:-无} / CDN ${cdn_size:-未知}）"
+            echo "need=true" >> "$GITHUB_OUTPUT"
+            echo "location=$location" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 下载安装包
+        id: fetch
+        if: steps.probe.outputs.need == 'true'
+        env:
+          ASSET: ${{ steps.probe.outputs.asset }}
+          LOCATION: ${{ steps.probe.outputs.location }}
+        run: |
+          set -euo pipefail
+
+          curl -fL --retry 3 --retry-delay 5 --max-time 1800 -o "$ASSET" "$LOCATION"
+
+          size=$(stat -c%s "$ASSET")
+          echo "size=$size" >> "$GITHUB_OUTPUT"
+          echo "::notice::已下载 ${ASSET}（$(awk -v s="$size" 'BEGIN{printf "%.2f MB", s/1048576}')）"
 
       - name: 收录到同一版本 Release
-        if: steps.query.outputs.found == 'true'
+        if: steps.probe.outputs.need == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ steps.query.outputs.tag }}
-          VER: ${{ steps.query.outputs.version }}
-          ASSET: ${{ steps.fetch.outputs.asset }}
-          LOCAL_SIZE: ${{ steps.fetch.outputs.size }}
+          TAG: ${{ steps.probe.outputs.tag }}
+          VER: ${{ steps.probe.outputs.version }}
+          ASSET: ${{ steps.probe.outputs.asset }}
         run: |
           set -euo pipefail
 
@@ -118,20 +145,13 @@ jobs:
             done
           fi
 
-          # ── 2. 上传资产：同大小跳过，不同则覆盖 ──
+          # ── 2. 上传资产（同名覆盖，先到先得、后到补齐） ──
+          gh release upload "$TAG" "$ASSET" --repo "$REPO" --clobber
+          echo "::notice::已上传 $ASSET"
+
+          # ── 3. 重写说明，标注三端收录状态 ──
           assets=$(gh release view "$TAG" --repo "$REPO" --json assets)
-          remote_size=$(printf '%s' "$assets" \
-            | jq -r --arg n "$ASSET" '.assets[] | select(.name == $n) | .size' | head -1)
 
-          if [ -n "$remote_size" ] && [ "$remote_size" = "$LOCAL_SIZE" ]; then
-            echo "::notice::$ASSET 已存在且大小一致，跳过上传"
-          else
-            gh release upload "$TAG" "$ASSET" --repo "$REPO" --clobber
-            echo "::notice::已上传 $ASSET"
-            assets=$(gh release view "$TAG" --repo "$REPO" --json assets)
-          fi
-
-          # ── 3. 重写说明：标注三端收录状态 ──
           notes="**版本**：${VER}"
           notes="${notes}"$'\n\n'
           notes="${notes}| 平台 | 状态 | 文件 | 大小 |"
