@@ -39,7 +39,7 @@ jobs:
             ext: pkg
 
     steps:
-      - name: 查询版本并比对是否需要更新
+      - name: 跟随 302 解析版本并比对
         id: probe
         env:
           RID: ${{ matrix.release_id }}
@@ -49,41 +49,48 @@ jobs:
         run: |
           set -euo pipefail
 
-          API='https://api.nrd.nie.163.com/api/v1/release/dl-infos?channel=gwqd'
-          json=$(curl -fsSL --retry 3 --max-time 30 "$API")
-
-          ver=$(printf '%s' "$json" | jq -r --arg id "$RID" \
-            '.data.release_download_info_map[$id].version_name // empty')
-          ts=$(printf '%s' "$json" | jq -r --arg id "$RID" \
-            '.data.release_download_info_map[$id].released_at // 0')
-
-          if [ -z "$ver" ]; then
-            echo "::warning::id=$RID 无版本数据，跳过"
-            echo "need=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          tag="uuyc_${ver}"
-          asset="uuyc_${ver}_${PLATFORM}.${EXT}"
-
-          echo "version=$ver" >> "$GITHUB_OUTPUT"
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "asset=$asset" >> "$GITHUB_OUTPUT"
-
-          # 取 CDN 真实地址；失败时不中断，交给下面的空值判断
+          # ── 1. 跟随下载入口的 302，拿到真实 CDN 地址 ──
+          # 版本号一律以此为准：dl-infos 返回的 version_name 与 302 后的实际包
+          # 可能不一致（实测出现过 info 报 4.50.1、实际包仍是 4.50.0）
           entry="https://api.nrd.nie.163.com/api/v1/release/dl/${RID}?channel=gwqd"
           location=$( { curl -fsS --retry 3 --max-time 30 -o /dev/null -D - "$entry" \
             | tr -d '\r' \
             | awk 'tolower($1) == "location:" { sub(/^[Ll]ocation:[[:space:]]*/, ""); print; exit }'; } || true )
 
           if [ -z "$location" ]; then
-            echo "::warning::未取得 CDN 地址，本轮跳过"
+            echo "::warning::未取得 302 跳转地址（id=$RID），本轮跳过"
             echo "need=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           echo "location=$location" >> "$GITHUB_OUTPUT"
 
-          # 取 CDN 文件体积：优先 HEAD，HEAD 不支持（405 等）时退回 Range
+          # ── 2. 从包头解析版本号 ──
+          fname=$(basename "${location%%\?*}")
+          ver=$( { printf '%s' "$fname" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1; } || true )
+
+          if [ -z "$ver" ]; then
+            # 兜底：仅当包名解析不出时才回退 dl-infos
+            echo "::warning::包名 ${fname} 中无版本号，回退 dl-infos"
+            API='https://api.nrd.nie.163.com/api/v1/release/dl-infos?channel=gwqd'
+            json=$(curl -fsSL --retry 3 --max-time 30 "$API")
+            ver=$(printf '%s' "$json" | jq -r --arg id "$RID" \
+              '.data.release_download_info_map[$id].version_name // empty')
+          fi
+
+          if [ -z "$ver" ]; then
+            echo "::warning::无法确定版本号（id=$RID），本轮跳过"
+            echo "need=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          tag="uuyc_${ver}"
+          asset="uuyc_${ver}_${PLATFORM}.${EXT}"
+          echo "file=$fname"
+          echo "version=$ver"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "asset=$asset" >> "$GITHUB_OUTPUT"
+
+          # ── 3. 取 CDN 文件体积：优先 HEAD，不支持时退回 Range ──
           cdn_size=$( { curl -fsS -I --max-time 30 "$location" 2>/dev/null | tr -d '\r' \
             | awk 'tolower($1) == "content-length:" { gsub(/[^0-9]/, "", $0); print; exit }'; } || true )
 
@@ -95,7 +102,7 @@ jobs:
           fi
           echo "cdn_size=${cdn_size:-<未知>}"
 
-          # 远端已有同名资产的大小
+          # ── 4. 与库内同名资产比对 ──
           assets=$(gh release view "$tag" --repo "$REPO" --json assets 2>/dev/null || echo '{"assets":[]}')
           remote_size=$(printf '%s' "$assets" \
             | jq -r --arg n "$asset" '.assets[] | select(.name == $n) | .size' 2>/dev/null | head -1 || true)
@@ -105,7 +112,6 @@ jobs:
             echo "::notice::${asset} 已是最新（${cdn_size} 字节），无需下载"
             echo "need=false" >> "$GITHUB_OUTPUT"
           elif [ -n "$remote_size" ] && [ -z "$cdn_size" ]; then
-            # 体积拿不到但版本号未变，保守跳过，避免每轮重下
             echo "::warning::${asset} 已在库内，但 CDN 体积未知，保守跳过（下一轮再试）"
             echo "need=false" >> "$GITHUB_OUTPUT"
           else
@@ -185,11 +191,8 @@ jobs:
         run: |
           set -euo pipefail
 
-          API='https://api.nrd.nie.163.com/api/v1/release/dl-infos?channel=gwqd'
-          json=$(curl -fsSL --retry 3 --max-time 30 "$API")
-
           # 遍历仓库全部版本 Release（不只当前版本）：
-          # 接口只给最新版本号，历史 Release 若只靠它会被漏刷，永远停在旧格式
+          # 历史 Release 若只按当前版本号处理会被漏刷，永远停在旧格式
           tags=$(gh release list --repo "$REPO" --limit 200 --json tagName \
             -q '.[].tagName' | grep '^uuyc_' || true)
 
@@ -215,7 +218,8 @@ jobs:
             notes="${notes}| --- | --- | --- | --- | --- |"
 
             for p in $PLATFORMS; do
-              # 用资产上传时间而非接口时间：接口只给当前版本，对历史版本会张冠李戴
+              # 收录时间用资产上传时间，不用接口时间：
+              # 接口只给当前版本，对历史版本会张冠李戴
               hit=$(printf '%s' "$assets" \
                 | jq -r --arg p "$p" '.assets[]
                     | select(.name | contains($p))
@@ -235,7 +239,7 @@ jobs:
             done
 
             notes="${notes}"$'\n\n'
-            notes="${notes}> 安装包来自官方 CDN 直链，未做改动。同一版本各平台发布不同步时，先到的先收录，后到的自动补入同一个 Release。"
+            notes="${notes}> 安装包来自官方 CDN 直链，未做改动。版本号取自 302 后的实际包名。同一版本各平台发布不同步时，先到的先收录，后到的自动补入同一个 Release。"
 
             printf '%s\n' "$notes" > /tmp/notes.md
 
