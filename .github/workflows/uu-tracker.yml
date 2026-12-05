@@ -239,7 +239,7 @@ jobs:
             done
 
             notes="${notes}"$'\n\n'
-            notes="${notes}> 安装包来自官方 CDN 直链，未做改动。版本号取自 302 后的实际包名。同一版本各平台发布不同步时，先到的先收录，后到的自动补入同一个 Release。"
+            notes="${notes}> 安装包取自官方分发渠道，未做改动。版本号以 302 后的实际包名为准。同一版本各平台发布不同步时，先到的先收录，后到的自动补入同一个 Release。"
 
             printf '%s\n' "$notes" > /tmp/notes.md
 
