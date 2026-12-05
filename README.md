@@ -14,7 +14,17 @@
 
 ## 远端
 
-| 名称 | 地址 |
+单 `origin` 承载全部，**拉取走 Gitee，推送双发**：
+
+| 方向 | 地址 |
 |---|---|
-| origin | git@github.com:403bug/uu_history.git |
-| gitee  | git@gitee.com:sjmy1/uu_history.git |
+| fetch（拉取，主） | git@gitee.com:sjmy1/uu_history.git |
+| push（推送） | git@github.com:403bug/uu_history.git |
+| push（推送） | git@gitee.com:sjmy1/uu_history.git |
+
+```bash
+git pull    # 从 Gitee 拉
+git push    # GitHub + Gitee 同时推
+```
+
+只推 GitHub：`git push git@github.com:403bug/uu_history.git main`
