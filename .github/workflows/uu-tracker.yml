@@ -1,0 +1,136 @@
+name: uu 远程版本跟踪
+
+on:
+  # 每 6 小时检测一次（UTC）
+  schedule:
+    - cron: "0 */6 * * *"
+  # 支持手动触发
+  workflow_dispatch:
+
+# 同一时间只跑一轮，避免重复上传
+concurrency:
+  group: uu-remote-tracker
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  track:
+    name: 跟踪 ${{ matrix.platform }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows
+            release_id: 1
+            ext: exe
+          - platform: android
+            release_id: 2
+            ext: apk
+          - platform: mac
+            release_id: 4
+            ext: pkg
+
+    steps:
+      - name: 查询当前线上版本
+        id: query
+        run: |
+          set -euo pipefail
+
+          API='https://api.nrd.nie.163.com/api/v1/release/dl-infos?channel=gwqd'
+          json=$(curl -fsSL --retry 3 --max-time 30 "$API")
+
+          ver=$(printf '%s' "$json" | jq -r --arg id "$RID" \
+            '.data.release_download_info_map[$id].version_name // empty')
+          ts=$(printf '%s' "$json" | jq -r --arg id "$RID" \
+            '.data.release_download_info_map[$id].released_at // 0')
+
+          if [ -z "$ver" ]; then
+            echo "::warning::id=$RID 无版本数据，跳过"
+            echo "found=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          released_iso=$(date -u -d "@$ts" '+%Y-%m-%d %H:%M:%S UTC' 2>/dev/null || echo "$ts")
+          tag="${{ matrix.platform }}-v$ver"
+
+          echo "found=true" >> "$GITHUB_OUTPUT"
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "released=$released_iso" >> "$GITHUB_OUTPUT"
+
+          # 已存在同 tag 的 release 就跳过
+          if gh release view "$tag" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::$tag 已存在，跳过"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::发现新版本 $ver，准备发布"
+          fi
+        env:
+          RID: ${{ matrix.release_id }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 下载安装包
+        id: fetch
+        if: steps.query.outputs.found == 'true' && steps.query.outputs.exists == 'false'
+        env:
+          RID: ${{ matrix.release_id }}
+          VER: ${{ steps.query.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          entry="https://api.nrd.nie.163.com/api/v1/release/dl/${RID}?channel=gwqd"
+
+          # 取 302 的 Location（真实 CDN 地址）
+          location=$(curl -fsS --retry 3 --max-time 30 -o /dev/null -D - "$entry" \
+            | tr -d '\r' \
+            | awk 'tolower($1) == "location:" { sub(/^[Ll]ocation:[[:space:]]*/, ""); print; exit }')
+
+          if [ -z "$location" ]; then
+            echo "::error::下载入口未返回重定向地址"
+            exit 1
+          fi
+          echo "CDN: $location"
+
+          asset="uu-remote-${VER}-${{ matrix.platform }}.${{ matrix.ext }}"
+          echo "asset=$asset" >> "$GITHUB_OUTPUT"
+
+          curl -fL --retry 3 --retry-delay 5 --max-time 1800 -o "$asset" "$location"
+          size=$(du -h "$asset" | cut -f1)
+          echo "大小: $size"
+          echo "size=$size" >> "$GITHUB_OUTPUT"
+
+      - name: 创建 Release
+        if: steps.query.outputs.found == 'true' && steps.query.outputs.exists == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.query.outputs.tag }}
+          VER: ${{ steps.query.outputs.version }}
+          RELEASED: ${{ steps.query.outputs.released }}
+          ASSET: ${{ steps.fetch.outputs.asset }}
+          SIZE: ${{ steps.fetch.outputs.size }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+
+          title="uu 远程 ${PLATFORM} v${VER}"
+
+          notes=$(cat <<EOF
+          **平台**：${PLATFORM}
+          **版本**：v${VER}
+          **发布时间**：${RELEASED}
+          **安装包**：${ASSET}（${SIZE}）
+
+          > 版本信息来自官方分发接口 \`dl-infos?channel=gwqd\`，安装包由官方 CDN 直链下载，未做任何改动。
+          EOF
+          )
+
+          gh release create "$TAG" "$ASSET" \
+            --repo "${{ github.repository }}" \
+            --title "$title" \
+            --notes "$notes"
+
+          echo "::notice::已发布 $TAG"

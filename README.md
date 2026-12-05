@@ -1,32 +1,50 @@
 # uu_history
 
-记录 **uu 远程** 各历史版本的仓库。
+记录 **uu 远程** 各历史版本，版本变化时自动生成 Release。
 
-## 统计范围
+## 覆盖平台
 
-只记录三端：
-
-| 平台 | 形式 |
+| 平台 | 安装包 |
 |---|---|
+| Windows | `.exe` |
 | Android | `.apk` |
-| iOS | App Store（无独立包） |
 | macOS | `.pkg` |
 
-Windows、Android TV 等其他端不在本仓库统计内。
+iOS 走 App Store 分发，没有独立安装包，不在本仓库记录。
 
-## 数据
+## 工作机制
 
-- `data/versions.json` —— 版本记录，按平台分组，每端保留完整历史（版本号、发布时间、包名、体积）。
-- `scripts/collect.py` —— 采集脚本，只拉取上述三端，自动去重追加。
+`.github/workflows/uu-tracker.yml` 每 6 小时跑一轮，三个平台各自独立 job（互不阻塞）：
+
+1. 请求官方分发接口 `dl-infos?channel=gwqd`，读取该平台最新 `version_name`
+2. 用 tag `{platform}-v{version}` 检查 Release 是否已存在
+3. 不存在则跟随 302 从官方 CDN 下载安装包，创建 Release 并把安装包挂为资产
+4. 已存在的版本直接跳过
+
+重复运行不会产生重复 Release，任一平台失败不影响另外两个。
+
+## 触发
+
+- **自动**：每 6 小时（UTC 00/06/12/18 点）
+- **手动**：仓库 Actions 页 → 「uu 远程版本跟踪」→ Run workflow
+
+命令行手动触发：
 
 ```bash
-python3 scripts/collect.py            # 采集并合并
-python3 scripts/collect.py --dry-run  # 预览不落盘
+gh workflow run uu-tracker.yml
 ```
 
-版本号倒序排列，同一版本重复采集不会产生重复记录。
+## 产物示例
 
-## 约定
+```
+tag     windows-v4.50.0
+title   uu 远程 windows v4.50.0
+asset   uu-remote-4.50.0-windows.exe
+```
 
-- 大文件走 Git LFS（见 `.gitattributes`），避免仓库膨胀。
-- 每个版本目录内保留 `manifest.json`（版本号、sha256、抓取时间），便于校验。
+安装包来自官方 CDN 直链，未做任何改动，另附原始包名与体积信息。
+
+## 说明
+
+- Release 是本仓库的唯一版本历史，不额外维护版本清单文件。
+- 安装包体积较大（数十至上百 MB），通过 Release 存储，不进 Git 历史。
